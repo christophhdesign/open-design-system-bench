@@ -34,7 +34,7 @@ test('instant model is labeled as data-only and carries the computed headline', 
   assert.match(model.flavorNote, /No authored findings/);
   assert.equal(model.reportId, 'my-system-2026-01-02-medium');
   const cover = Object.fromEntries(model.coverRows);
-  assert.equal(cover['Harness'], 'open-design-system-bench v1.5');
+  assert.equal(cover['Harness'], 'open-design-system-bench v1.6');
   assert.equal(cover['System'], 'my-system');
   assert.equal(cover['Graded cells'], `${stats.summary.okCount} / ${stats.summary.cellCount}`);
 
