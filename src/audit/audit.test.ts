@@ -824,6 +824,38 @@ test('export-hygiene reachability understands NodeNext specifiers (./dir/index.j
   }
 });
 
+test('export-hygiene reachability understands bundler-style TypeScript specifiers (./dir/index.ts, ./dir/index.tsx)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'open-design-system-bench-audit-tsext-reach-'));
+  const system = 'tsextkit';
+  try {
+    writeFile(join(root, 'package.json'), JSON.stringify({ name: '@tsextkit/components', main: './dist/index.js' }));
+    // A barrel written under allowImportingTsExtensions names the source
+    // files themselves. alpha/ and beta/ ARE re-exported and used to be
+    // flagged unreachable, because './alpha/index.ts' was reduced to a dir
+    // called 'alpha/index.ts'. gamma/ is re-exported by nothing and must stay
+    // flagged, so a pass here is a measured one.
+    writeFile(join(root, 'src', 'index.ts'), "export * from './alpha/index.ts';\nexport { Beta } from './beta/index.tsx';\n");
+    writeFile(join(root, 'src', 'alpha', 'index.ts'), "export const Alpha = () => null;\n");
+    writeFile(join(root, 'src', 'beta', 'index.tsx'), "export const Beta = () => <div />;\n");
+    writeFile(join(root, 'src', 'gamma', 'index.ts'), "export const Gamma = () => null;\n");
+    const cfg: SystemConfig = {
+      root,
+      rootEnv: 'OPEN_DESIGN_SYSTEM_BENCH_TSEXTKIT_DIR',
+      componentsSrc: 'src',
+      componentsPkg: '@tsextkit/components',
+      foundationsPkg: '@tsextkit/foundations',
+      catalogStrategy: 'docgen',
+      agentContext: { agentsMd: [] },
+    };
+    const result = await checkExportHygiene(system, cfg, { catalogsDir: join(root, 'c'), tokensDir: join(root, 't') });
+    const unreachable = result.findings.filter((f) => f.message.includes('not reachable')).map((f) => f.message);
+    assert.equal(unreachable.length, 1, `expected only gamma/ unreachable, got: ${JSON.stringify(unreachable)}`);
+    assert.ok(unreachable[0].startsWith('gamma/'), `expected gamma/ to be the unreachable dir, got: ${JSON.stringify(unreachable)}`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('export-hygiene treats an exports-map "./*" wildcard as making every component dir reachable', async () => {
   const root = mkdtempSync(join(tmpdir(), 'open-design-system-bench-audit-wildcard-exports-'));
   const system = 'wildcardkit';
