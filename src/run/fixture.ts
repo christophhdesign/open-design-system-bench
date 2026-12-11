@@ -125,6 +125,43 @@ export function extraPackageTsPaths(cfg: Pick<SystemConfig, 'root' | 'extraPacka
 }
 
 /**
+ * What would stop a configured extra package from resolving in this system's
+ * fixture, as messages; empty when nothing would. An extra package that does
+ * not resolve fails compile with TS2307 in the agent's own file, which
+ * attributeTscErrors rightly reads as the agent's error, so a typo in the
+ * config would be graded as the model's mistake on every cell that follows the
+ * system's docs. That has to be refused before a cell runs, not scored.
+ *
+ * Two things can go wrong. The fixture template may have nowhere to put the
+ * aliases: only source-app carries the placeholder lines, so custom-elements-app
+ * and a hand-written template without them are reported rather than silently
+ * left unaliased. Or an entry's "src" may not hold the `index.ts` the alias
+ * points at. npm mode is exempt: there the packages come from the install.
+ */
+export function extraPackageProblems(system: SystemId, cfg: SystemConfig): string[] {
+  const extras = cfg.extraPackages ?? [];
+  if (extras.length === 0 || cfg.consume === 'npm') return [];
+  const template = templateDir(system, cfg);
+  const tsconfig = join(template, 'tsconfig.json');
+  if (existsSync(tsconfig) && !SYSTEM_TS_PATHS_LINE.test(readFileSync(tsconfig, 'utf8'))) {
+    return [
+      `extraPackages (${extras.map(({ pkg }) => pkg).join(', ')}) cannot be aliased in this system's fixture (${template}): its tsconfig.json has no "__SYSTEM_TS_PATHS__" line. ` +
+        'Only the source-app fixture aliases extra packages so far; remove the entries, or a cell importing one fails compile through no fault of its own',
+    ];
+  }
+  return extras
+    .map(({ pkg, src }) => ({ pkg, entry: join(resolve(cfg.root), src, 'index.ts') }))
+    .filter(({ entry }) => !existsSync(entry))
+    .map(({ pkg, entry }) => `extraPackages: "${pkg}" has no entry file at ${entry} ("src" is relative to root, and the entry must be index.ts)`);
+}
+
+/** Throws the extraPackageProblems of a system, so a run or a re-grade stops on a config error instead of grading it. */
+export function assertExtraPackagesResolve(system: SystemId, cfg: SystemConfig): void {
+  const problems = extraPackageProblems(system, cfg);
+  if (problems.length > 0) throw new Error(`"${system}": ${problems.join('; ')}`);
+}
+
+/**
  * Vite alias entries for SystemConfig.extraPackages, as source text for the
  * template's alias array. Same anchored-regex shape as the componentsPkg
  * entries, built from escaped strings for the same reason (a scoped name's
@@ -315,6 +352,8 @@ async function prepareNpmTemplate(system: SystemId, cfg: SystemConfig): Promise<
 
 /** npm install in the system's fixture template dir, once. No-op if node_modules already exists. */
 export async function prepareTemplate(system: SystemId, cfg: SystemConfig): Promise<void> {
+  // Before the first cell, so a mistyped extraPackages costs nothing.
+  assertExtraPackagesResolve(system, cfg);
   if (cfg.consume === 'npm') {
     await prepareNpmTemplate(system, cfg);
     return;
@@ -827,6 +866,7 @@ export async function provisionWorkspace(opts: ProvisionOptions): Promise<void> 
 export function refreshWorkspaceTsconfig(workspaceDir: string, system: SystemId, cfg: SystemConfig): void {
   const template = join(templateDir(system, cfg), 'tsconfig.json');
   if (!existsSync(workspaceDir) || !existsSync(template)) return;
+  assertExtraPackagesResolve(system, cfg);
   writeFileSync(join(workspaceDir, 'tsconfig.json'), readFileSync(template, 'utf8'));
   substitutePlaceholders(workspaceDir, cfg);
 }

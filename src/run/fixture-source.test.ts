@@ -15,7 +15,18 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { applyFoundationsCssPlaceholder, copyTemplate, extraPackageTsPaths, substitutePlaceholders, systemTsPaths, WORKSPACE_README } from './fixture.ts';
+import {
+  applyFoundationsCssPlaceholder,
+  assertExtraPackagesResolve,
+  copyTemplate,
+  extraPackageProblems,
+  extraPackageTsPaths,
+  prepareTemplate,
+  refreshWorkspaceTsconfig,
+  substitutePlaceholders,
+  systemTsPaths,
+  WORKSPACE_README,
+} from './fixture.ts';
 import { attributeTscErrors, gradeCompile } from '../grade/mechanical/compile.ts';
 import type { GradeContext } from '../grade/context.ts';
 import { PKG_ROOT, paths } from '../config.ts';
@@ -418,6 +429,42 @@ test('agent code importing an extra package compiles only once it is configured'
     assert.equal(tsc(), '');
   } finally {
     cleanup();
+  }
+});
+
+test('an extra package that would not resolve is refused before a run or a re-grade, not graded', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'odsb-extras-root-'));
+  const ws = mkdtempSync(join(tmpdir(), 'odsb-extras-ws-'));
+  // An id with no per-system fixture dir, so the generic templates are what get checked.
+  const system = 'synthetic-extras';
+  try {
+    mkdirSync(join(root, 'packages/recipes/src'), { recursive: true });
+    writeFileSync(join(root, 'packages/recipes/src/index.ts'), 'export const confirmLabel = (s: string): string => s;\n');
+    const good = baseSourceConfig({ root, extraPackages: [{ pkg: '@acme/recipes', src: 'packages/recipes/src' }] });
+    // The typo that used to cost a TS2307 in the agent's own file on every cell.
+    const typo = baseSourceConfig({ root, extraPackages: [{ pkg: '@acme/recipes', src: 'packages/recipe/src' }] });
+
+    assert.deepEqual(extraPackageProblems(system, good), []);
+    assert.doesNotThrow(() => assertExtraPackagesResolve(system, good));
+    assert.deepEqual(extraPackageProblems(system, baseSourceConfig({ root })), [], 'nothing configured, nothing to check');
+
+    const problems = extraPackageProblems(system, typo);
+    assert.equal(problems.length, 1);
+    assert.match(problems[0]!, /^extraPackages: "@acme\/recipes" has no entry file at .*packages\/recipe\/src\/index\.ts/);
+    // Both paths that would otherwise compile a cell against the bad alias stop on it.
+    await assert.rejects(prepareTemplate(system, typo), /^Error: "synthetic-extras": extraPackages: "@acme\/recipes" has no entry file/);
+    assert.throws(() => refreshWorkspaceTsconfig(ws, system, typo), /has no entry file/);
+
+    // custom-elements-app has no line to put the aliases on: reported, not left silently unaliased.
+    const customElements = extraPackageProblems(system, { ...good, componentModel: 'custom-elements' });
+    assert.equal(customElements.length, 1);
+    assert.match(customElements[0]!, /^extraPackages \(@acme\/recipes\) cannot be aliased in this system's fixture/);
+
+    // npm mode installs its packages; the source alias and its entry file are not in play.
+    assert.deepEqual(extraPackageProblems(system, { ...typo, consume: 'npm' }), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(ws, { recursive: true, force: true });
   }
 });
 

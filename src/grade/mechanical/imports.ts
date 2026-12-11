@@ -44,7 +44,7 @@ export function gradeImports(ctx: GradeContext): DimensionResult {
       diffs.push({
         dimension: 'imports',
         message: `Disallowed import '${imp.source}' in ${file.path}`,
-        fix: `Use ${ctx.systemCfg.componentsPkg} (or ${ctx.systemCfg.foundationsPkg}) or a relative import instead of '${imp.source}'.`,
+        fix: `Use ${[...new Set([ctx.systemCfg.componentsPkg, ctx.systemCfg.foundationsPkg, ...(ctx.systemCfg.extraPackages ?? []).map(({ pkg }) => pkg)])].join(', ')} or a relative import instead of '${imp.source}'.`,
       });
     }
   }

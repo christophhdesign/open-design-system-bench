@@ -693,10 +693,11 @@ async function cmdDoctor(configPathArg: string | undefined, tasksDirArg: string 
         warnings.push(`${system}: tokens are stale vs the live foundations css — re-run "npm run extract"`);
       }
     }
-    const { templateDir } = await import('./run/fixture.ts');
+    const { templateDir, extraPackageProblems } = await import('./run/fixture.ts');
     if (!existsSync(join(templateDir(system, cfg), 'node_modules'))) {
       warnings.push(`${system}: fixture template not installed yet (auto-installs on first run)`);
     }
+    for (const problem of extraPackageProblems(system, cfg)) problems.push(`${system}: ${problem}`);
 
     if (cfg.docsUrl) {
       const probe = await probeDocsUrlHead(cfg.docsUrl);
