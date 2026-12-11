@@ -1,7 +1,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join, dirname, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { BenchConfig, SystemId, SystemsConfig } from './types.ts';
+import type { BenchConfig, SystemConfig, SystemId, SystemsConfig } from './types.ts';
 
 export const PKG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -65,8 +65,37 @@ export function loadSystems(configPath: string = paths.systemsConfig): SystemsCo
     const override = process.env[cfg.rootEnv];
     if (override) cfg.root = override;
     cfg.root = resolve(cfg.root);
+    validateExtraPackages(id, cfg, configPath);
   }
   return systems;
+}
+
+/**
+ * extraPackages is hand-written JSON that the imports grader and the fixture
+ * aliases both read without looking. A malformed entry (a bare package name,
+ * a missing "src") would otherwise surface as a path TypeError deep in
+ * provisioning, so it is refused here, by name. Whether each "src" exists is a
+ * question about the checkout, not the config: see extraPackageProblems in
+ * src/run/fixture.ts.
+ */
+function validateExtraPackages(id: SystemId, cfg: SystemConfig, configPath: string): void {
+  const extra: unknown = cfg.extraPackages;
+  if (extra === undefined) return;
+  const where = `"${id}".extraPackages in ${configPath}`;
+  const shape = 'expected [{ "pkg": "@scope/name", "src": "path/relative/to/root" }]';
+  if (!Array.isArray(extra)) throw new Error(`${where} must be a list: ${shape}`);
+  const seen = new Set<string>();
+  extra.forEach((entry: unknown, i) => {
+    const e = (entry ?? {}) as { pkg?: unknown; src?: unknown };
+    if (typeof e.pkg !== 'string' || !e.pkg || typeof e.src !== 'string' || !e.src) {
+      throw new Error(`${where}[${i}] is ${JSON.stringify(entry)}: ${shape}`);
+    }
+    if (e.pkg === cfg.componentsPkg || e.pkg === cfg.foundationsPkg) {
+      throw new Error(`${where}[${i}] names "${e.pkg}", which is already this system's componentsPkg or foundationsPkg`);
+    }
+    if (seen.has(e.pkg)) throw new Error(`${where} lists "${e.pkg}" more than once`);
+    seen.add(e.pkg);
+  });
 }
 
 /**

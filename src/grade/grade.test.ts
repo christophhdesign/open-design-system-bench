@@ -104,6 +104,23 @@ test('gradeImports flags a disallowed foreign import', () => {
   assert.ok(result.diffs.some((d) => d.message.includes('antd')));
 });
 
+test('gradeImports allows a configured extra package and its subpaths, and nothing it merely prefixes', () => {
+  const files = [
+    file(
+      'src/App.tsx',
+      `import { ConfirmDialog } from '@acme-ui/recipes';\nimport '@acme-ui/recipes/styles.css';\nimport { Old } from '@acme-ui/recipes-legacy';\n`,
+    ),
+  ];
+  const without = gradeImports(makeCtx(files));
+  assert.equal(without.diffs.length, 3, 'unconfigured, all three are foreign');
+  const ctx = { ...makeCtx(files), systemCfg: { ...systemCfg, extraPackages: [{ pkg: '@acme-ui/recipes', src: 'packages/recipes/src' }] } };
+  const result = gradeImports(ctx);
+  assert.deepEqual(
+    result.diffs.map((d) => d.message),
+    ["Disallowed import '@acme-ui/recipes-legacy' in src/App.tsx"],
+  );
+});
+
 // ---------------------------------------------------------------------------
 // apiFidelity
 // ---------------------------------------------------------------------------
@@ -163,6 +180,35 @@ test('gradeApiFidelity scores 0 and fails when no design-system components are u
   assert.equal(result.score, 0);
   assert.equal(result.gate, 'fail');
   assert.ok(result.diffs.some((d) => d.message.includes('no design-system components used')));
+});
+
+test('gradeApiFidelity counts a name bound from an extra package as design-system usage, and says it was not checked', () => {
+  const withExtra = (files: AnalyzedFile[]): GradeContext => ({
+    ...makeCtx(files),
+    systemCfg: { ...systemCfg, extraPackages: [{ pkg: '@acme-ui/recipes', src: 'packages/recipes/src' }] },
+  });
+  const ignored = (r: DimensionResult) => r.diffs.some((d) => d.message.includes('no design-system components used'));
+
+  // A cell that follows the system's docs to its recipes package and uses nothing else.
+  const recipesOnly = [file('src/App.tsx', `import { ConfirmDialog } from '@acme-ui/recipes';\nexport function App() { return <ConfirmDialog madeUp />; }\n`)];
+  assert.ok(ignored(gradeApiFidelity(makeCtx(recipesOnly))), 'unconfigured, the package is foreign and nothing of the system was used');
+  const result = gradeApiFidelity(withExtra(recipesOnly));
+  assert.ok(!ignored(result), 'configured, the cell has not ignored the system');
+  assert.equal(result.gate, 'pass');
+  // The catalog does not cover the package, so the one diff is the note that never gates.
+  assert.equal(result.diffs.length, 1);
+  assert.match(result.diffs[0]!.message, /^not checked: ConfirmDialog from @acme-ui\/recipes \(extraPackages\)/);
+
+  // A stylesheet import binds no name, so it is not usage.
+  const cssOnly = [file('src/App.tsx', `import '@acme-ui/recipes/styles.css';\nexport function App() { return <div />; }\n`)];
+  assert.ok(ignored(gradeApiFidelity(withExtra(cssOnly))));
+
+  // Next to componentsPkg, what the catalog does cover is still checked.
+  const mixed = [file('src/App.tsx', `import { Button, Ghost } from '@acme-ui/components';\nimport { ConfirmDialog } from '@acme-ui/recipes';\nexport function App() { return <Button />; }\n`)];
+  const both = gradeApiFidelity(withExtra(mixed));
+  assert.equal(both.gate, 'fail');
+  assert.ok(both.diffs.some((d) => d.message.includes("Hallucinated component 'Ghost'")));
+  assert.ok(both.diffs.some((d) => d.message.startsWith('not checked: ConfirmDialog')));
 });
 
 // ---------------------------------------------------------------------------

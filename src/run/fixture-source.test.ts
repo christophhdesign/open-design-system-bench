@@ -15,7 +15,18 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { applyFoundationsCssPlaceholder, copyTemplate, substitutePlaceholders, systemTsPaths, WORKSPACE_README } from './fixture.ts';
+import {
+  applyFoundationsCssPlaceholder,
+  assertExtraPackagesResolve,
+  copyTemplate,
+  extraPackageProblems,
+  extraPackageTsPaths,
+  prepareTemplate,
+  refreshWorkspaceTsconfig,
+  substitutePlaceholders,
+  systemTsPaths,
+  WORKSPACE_README,
+} from './fixture.ts';
 import { attributeTscErrors, gradeCompile } from '../grade/mechanical/compile.ts';
 import type { GradeContext } from '../grade/context.ts';
 import { PKG_ROOT, paths } from '../config.ts';
@@ -275,6 +286,29 @@ test('source-app alias patterns survive a componentsPkg containing regex metacha
   }
 });
 
+test('source-app aliases each extra package in tsconfig and vite, and only when configured', () => {
+  const cfg = baseSourceConfig({ extraPackages: [{ pkg: '@acme/recipes', src: 'packages/recipes/src' }] });
+  const dir = stageSourceApp(cfg);
+  const plain = stageSourceApp(baseSourceConfig());
+  try {
+    assert.equal(resolveAlias(dir, '@acme/recipes'), '/systems/acme-ui/packages/recipes/src/index.ts');
+    assert.equal(resolveAlias(dir, '@acme/recipes/confirm'), '/systems/acme-ui/packages/recipes/src/confirm');
+    assert.equal(resolveAlias(dir, '@acme/recipes-legacy'), undefined);
+    // The components entries still resolve, and still win for their own package.
+    assert.equal(resolveAlias(dir, '@acme/components'), '/systems/acme-ui/packages/components/src/index.ts');
+    assert.deepEqual(extraPackageTsPaths(cfg), {
+      '@acme/recipes': ['/systems/acme-ui/packages/recipes/src/index.ts'],
+      '@acme/recipes/*': ['/systems/acme-ui/packages/recipes/src/*'],
+    });
+    assert.match(readFileSync(join(dir, 'tsconfig.json'), 'utf8'), /"@acme\/recipes": \["\/systems\/acme-ui\/packages\/recipes\/src\/index\.ts"\]/);
+    for (const d of [dir, plain]) assert.ok(!readFileSync(join(d, 'vite.config.ts'), 'utf8').includes('__EXTRA_PACKAGE_ALIASES__'), 'placeholder always replaced');
+    assert.equal(resolveAlias(plain, '@acme/recipes'), undefined, 'unconfigured: no alias');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(plain, { recursive: true, force: true });
+  }
+});
+
 test('custom-elements-app resolves the same two alias shapes', () => {
   const cfg = baseSourceConfig({ componentModel: 'custom-elements', componentsSrc: 'src' });
   const dir = mkdtempSync(join(tmpdir(), 'odsys-ce-app-'));
@@ -364,6 +398,73 @@ test('a monorepo sibling resolves through the system tsconfig paths, and fails w
     assert.match(tsc(), /packages\/ui\/src\/index\.ts.*TS2307: Cannot find module '@acme\/hooks'/, 'without them: the old failure, in the system source');
   } finally {
     cleanup();
+  }
+});
+
+test('agent code importing an extra package compiles only once it is configured', () => {
+  const { root, ws, cfg, agentCode, cleanup } = stageMonorepo();
+  try {
+    mkdirSync(join(root, 'packages/recipes/src'), { recursive: true });
+    writeFileSync(join(root, 'packages/recipes/src/index.ts'), 'export function confirmLabel(s: string): string { return `Confirm ${s}`; }\n');
+    // A root that maps no scope, so the recipes package resolves through extraPackages alone.
+    writeFileSync(join(root, 'tsconfig.json'), JSON.stringify({ compilerOptions: { paths: { '@acme/hooks': ['./packages/hooks/src'] } } }));
+    const tsc = () => {
+      try {
+        execFileSync(join(PKG_ROOT, 'node_modules/.bin/tsc'), ['--noEmit', '-p', join(ws, 'tsconfig.json')], { encoding: 'utf8' });
+        return '';
+      } catch (err) {
+        return String((err as { stdout?: string }).stdout ?? err);
+      }
+    };
+    // Re-stages the template the way stageMonorepo does, keeping only the agent's file in src.
+    const stage = (extra?: SystemConfig['extraPackages']) => {
+      copyTemplate(SOURCE_APP_DIR, ws);
+      substitutePlaceholders(ws, { ...cfg, extraPackages: extra });
+      rmSync(join(ws, 'src'), { recursive: true });
+      agentCode("import { confirmLabel } from '@acme/other-recipes';\nexport const label: string = confirmLabel('delete');\n");
+    };
+    stage();
+    assert.match(tsc(), /TS2307: Cannot find module '@acme\/other-recipes'/);
+    stage([{ pkg: '@acme/other-recipes', src: 'packages/recipes/src' }]);
+    assert.equal(tsc(), '');
+  } finally {
+    cleanup();
+  }
+});
+
+test('an extra package that would not resolve is refused before a run or a re-grade, not graded', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'odsb-extras-root-'));
+  const ws = mkdtempSync(join(tmpdir(), 'odsb-extras-ws-'));
+  // An id with no per-system fixture dir, so the generic templates are what get checked.
+  const system = 'synthetic-extras';
+  try {
+    mkdirSync(join(root, 'packages/recipes/src'), { recursive: true });
+    writeFileSync(join(root, 'packages/recipes/src/index.ts'), 'export const confirmLabel = (s: string): string => s;\n');
+    const good = baseSourceConfig({ root, extraPackages: [{ pkg: '@acme/recipes', src: 'packages/recipes/src' }] });
+    // The typo that used to cost a TS2307 in the agent's own file on every cell.
+    const typo = baseSourceConfig({ root, extraPackages: [{ pkg: '@acme/recipes', src: 'packages/recipe/src' }] });
+
+    assert.deepEqual(extraPackageProblems(system, good), []);
+    assert.doesNotThrow(() => assertExtraPackagesResolve(system, good));
+    assert.deepEqual(extraPackageProblems(system, baseSourceConfig({ root })), [], 'nothing configured, nothing to check');
+
+    const problems = extraPackageProblems(system, typo);
+    assert.equal(problems.length, 1);
+    assert.match(problems[0]!, /^extraPackages: "@acme\/recipes" has no entry file at .*packages\/recipe\/src\/index\.ts/);
+    // Both paths that would otherwise compile a cell against the bad alias stop on it.
+    await assert.rejects(prepareTemplate(system, typo), /^Error: "synthetic-extras": extraPackages: "@acme\/recipes" has no entry file/);
+    assert.throws(() => refreshWorkspaceTsconfig(ws, system, typo), /has no entry file/);
+
+    // custom-elements-app has no line to put the aliases on: reported, not left silently unaliased.
+    const customElements = extraPackageProblems(system, { ...good, componentModel: 'custom-elements' });
+    assert.equal(customElements.length, 1);
+    assert.match(customElements[0]!, /^extraPackages \(@acme\/recipes\) cannot be aliased in this system's fixture/);
+
+    // npm mode installs its packages; the source alias and its entry file are not in play.
+    assert.deepEqual(extraPackageProblems(system, { ...typo, consume: 'npm' }), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(ws, { recursive: true, force: true });
   }
 });
 

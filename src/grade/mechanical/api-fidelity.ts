@@ -27,6 +27,13 @@
 // to declare as a JSX intrinsic, so the grader and the compiler agree on what
 // counts as an element.
 //
+// A system's other packages (SystemConfig.extraPackages) are the system too, so
+// binding a name from one counts as usage: a cell that follows the system's own
+// docs to its recipes package has not ignored the system. The catalog covers
+// componentsPkg only, though, so nothing imported from an extra package is
+// verified, and the result says so in a note that never gates rather than
+// passing those names off as checked.
+//
 // When the system config declares `contamination` sentinels (only meaningful
 // when benchmarking more than one system side by side), this dimension also
 // tags cross-system contamination: prop names or typography-utility casing
@@ -127,6 +134,9 @@ export function gradeApiFidelity(ctx: GradeContext): DimensionResult {
   const validExports = new Set(ctx.catalog.allExports);
   const propsTypeNames = new Set(ctx.catalog.allExports.map((e) => `${e}Props`));
   const contaminationProps = new Set(ctx.systemCfg.contamination?.props ?? []);
+  const extraPkgs = (ctx.systemCfg.extraPackages ?? []).map(({ pkg }) => pkg);
+  // Extra package -> the names a cell bound from it, none of them verifiable.
+  const unverified = new Map<string, Set<string>>();
 
   const style = ctx.systemCfg.contamination?.typographyStyle;
   const prefixes = style ? typographyPrefixes(ctx.tokens.typographyUtilities, style) : [];
@@ -138,6 +148,18 @@ export function gradeApiFidelity(ctx: GradeContext): DimensionResult {
     const localToExport = new Map<string, string>();
 
     for (const imp of file.analysis.imports) {
+      // An extra package is matched first, so an entry nested under componentsPkg
+      // is not graded against a catalog that does not describe it. A side-effect
+      // import (a stylesheet) binds nothing, and is not usage.
+      const extraPkg = extraPkgs.find((pkg) => matchesPkg(imp.source, pkg));
+      if (extraPkg) {
+        if (imp.names.length === 0) continue;
+        anySystemUsage = true;
+        const names = unverified.get(extraPkg) ?? new Set<string>();
+        for (const { imported, local } of imp.names) names.add(imported === '__default__' || imported === '*' ? local : imported);
+        unverified.set(extraPkg, names);
+        continue;
+      }
       if (!matchesPkg(imp.source, ctx.systemCfg.componentsPkg)) continue;
       anySystemUsage = true;
 
@@ -237,6 +259,14 @@ export function gradeApiFidelity(ctx: GradeContext): DimensionResult {
       gate: 'fail',
       diffs: [{ dimension: 'apiFidelity', message: 'no design-system components used' }],
     };
+  }
+
+  for (const [pkg, names] of unverified) {
+    diffs.push({
+      dimension: 'apiFidelity',
+      message: `not checked: ${[...names].sort().join(', ')} from ${pkg} (extraPackages). Counted as design-system usage, but the catalog covers ${ctx.systemCfg.componentsPkg} only, so these names and their props were not verified`,
+      fix: 'this never gates; it marks the part of the cell apiFidelity could not measure',
+    });
   }
 
   score = Math.max(0, Math.min(100, score));

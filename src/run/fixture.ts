@@ -58,6 +58,9 @@ const FOUNDATIONS_CSS_FALLBACK = 'foundations-css-not-configured.css';
 // paths block; substitutePlaceholders replaces the whole line with the
 // system's own package aliases (systemTsPaths), or drops it when there are none.
 const SYSTEM_TS_PATHS_LINE = /^([ \t]*)"__SYSTEM_TS_PATHS__": \[\],[ \t]*\n/m;
+// The vite alias-array line source-app carries for SystemConfig.extraPackages;
+// replaced with their entries, or dropped when there are none.
+const EXTRA_PACKAGE_ALIASES_LINE = /^([ \t]*)\/\/ __EXTRA_PACKAGE_ALIASES__[ \t]*\n/m;
 
 function readTsconfigOptions(tsconfigPath: string): ts.CompilerOptions | undefined {
   const { config, error } = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
@@ -108,8 +111,78 @@ export function systemTsPaths(cfg: Pick<SystemConfig, 'root' | 'componentsSrc' |
   return out;
 }
 
+/**
+ * tsconfig aliases for SystemConfig.extraPackages, shaped like the template's
+ * own componentsPkg pair: the bare name to `<src>/index.ts`, subpaths to `<src>/*`.
+ */
+export function extraPackageTsPaths(cfg: Pick<SystemConfig, 'root' | 'extraPackages'>): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const { pkg, src } of cfg.extraPackages ?? []) {
+    out[pkg] = [join(resolve(cfg.root), src, 'index.ts')];
+    out[`${pkg}/*`] = [join(resolve(cfg.root), src, '*')];
+  }
+  return out;
+}
+
+/**
+ * What would stop a configured extra package from resolving in this system's
+ * fixture, as messages; empty when nothing would. An extra package that does
+ * not resolve fails compile with TS2307 in the agent's own file, which
+ * attributeTscErrors rightly reads as the agent's error, so a typo in the
+ * config would be graded as the model's mistake on every cell that follows the
+ * system's docs. That has to be refused before a cell runs, not scored.
+ *
+ * Two things can go wrong. The fixture template may have nowhere to put the
+ * aliases: only source-app carries the placeholder lines, so custom-elements-app
+ * and a hand-written template without them are reported rather than silently
+ * left unaliased. Or an entry's "src" may not hold the `index.ts` the alias
+ * points at. npm mode is exempt: there the packages come from the install.
+ */
+export function extraPackageProblems(system: SystemId, cfg: SystemConfig): string[] {
+  const extras = cfg.extraPackages ?? [];
+  if (extras.length === 0 || cfg.consume === 'npm') return [];
+  const template = templateDir(system, cfg);
+  const tsconfig = join(template, 'tsconfig.json');
+  if (existsSync(tsconfig) && !SYSTEM_TS_PATHS_LINE.test(readFileSync(tsconfig, 'utf8'))) {
+    return [
+      `extraPackages (${extras.map(({ pkg }) => pkg).join(', ')}) cannot be aliased in this system's fixture (${template}): its tsconfig.json has no "__SYSTEM_TS_PATHS__" line. ` +
+        'Only the source-app fixture aliases extra packages so far; remove the entries, or a cell importing one fails compile through no fault of its own',
+    ];
+  }
+  return extras
+    .map(({ pkg, src }) => ({ pkg, entry: join(resolve(cfg.root), src, 'index.ts') }))
+    .filter(({ entry }) => !existsSync(entry))
+    .map(({ pkg, entry }) => `extraPackages: "${pkg}" has no entry file at ${entry} ("src" is relative to root, and the entry must be index.ts)`);
+}
+
+/** Throws the extraPackageProblems of a system, so a run or a re-grade stops on a config error instead of grading it. */
+export function assertExtraPackagesResolve(system: SystemId, cfg: SystemConfig): void {
+  const problems = extraPackageProblems(system, cfg);
+  if (problems.length > 0) throw new Error(`"${system}": ${problems.join('; ')}`);
+}
+
+/**
+ * Vite alias entries for SystemConfig.extraPackages, as source text for the
+ * template's alias array. Same anchored-regex shape as the componentsPkg
+ * entries, built from escaped strings for the same reason (a scoped name's
+ * slash would close a regex literal).
+ */
+function renderExtraPackageViteAliases(cfg: SystemConfig, indent: string): string {
+  return (cfg.extraPackages ?? [])
+    .map(({ pkg, src }) => {
+      const pattern = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const dir = join(resolve(cfg.root), src);
+      return (
+        `${indent}{ find: new RegExp(${JSON.stringify(`^${pattern}/(.+)$`)}), replacement: ${JSON.stringify(`${dir}/$1`)} },\n` +
+        `${indent}{ find: new RegExp(${JSON.stringify(`^${pattern}$`)}), replacement: ${JSON.stringify(join(dir, 'index.ts'))} },\n`
+      );
+    })
+    .join('');
+}
+
 function renderSystemTsPaths(cfg: SystemConfig, indent: string): string {
-  return Object.entries(systemTsPaths(cfg))
+  // Explicitly configured extras win over an inherited alias for the same name.
+  return Object.entries({ ...systemTsPaths(cfg), ...extraPackageTsPaths(cfg) })
     .map(([key, targets]) => `${indent}${JSON.stringify(key)}: ${JSON.stringify(targets)},\n`)
     .join('');
 }
@@ -279,6 +352,8 @@ async function prepareNpmTemplate(system: SystemId, cfg: SystemConfig): Promise<
 
 /** npm install in the system's fixture template dir, once. No-op if node_modules already exists. */
 export async function prepareTemplate(system: SystemId, cfg: SystemConfig): Promise<void> {
+  // Before the first cell, so a mistyped extraPackages costs nothing.
+  assertExtraPackagesResolve(system, cfg);
   if (cfg.consume === 'npm') {
     await prepareNpmTemplate(system, cfg);
     return;
@@ -502,6 +577,7 @@ export function substitutePlaceholders(destDir: string, cfg: SystemConfig): void
     if (!existsSync(filePath)) continue;
     const next = readFileSync(filePath, 'utf8')
       .replace(SYSTEM_TS_PATHS_LINE, (_line, indent: string) => renderSystemTsPaths(cfg, indent))
+      .replace(EXTRA_PACKAGE_ALIASES_LINE, (_line, indent: string) => renderExtraPackageViteAliases(cfg, indent))
       .split(SYSTEM_ROOT_PLACEHOLDER).join(cfg.root)
       .split(COMPONENTS_PKG_PLACEHOLDER).join(cfg.componentsPkg)
       .split(FOUNDATIONS_PKG_PLACEHOLDER).join(cfg.foundationsPkg)
@@ -790,6 +866,7 @@ export async function provisionWorkspace(opts: ProvisionOptions): Promise<void> 
 export function refreshWorkspaceTsconfig(workspaceDir: string, system: SystemId, cfg: SystemConfig): void {
   const template = join(templateDir(system, cfg), 'tsconfig.json');
   if (!existsSync(workspaceDir) || !existsSync(template)) return;
+  assertExtraPackagesResolve(system, cfg);
   writeFileSync(join(workspaceDir, 'tsconfig.json'), readFileSync(template, 'utf8'));
   substitutePlaceholders(workspaceDir, cfg);
 }
