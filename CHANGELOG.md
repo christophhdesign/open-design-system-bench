@@ -2,6 +2,20 @@
 
 What changed in open-design-system-bench, newest first. The project is GitHub-first (clone and run, no npm package), so dates are the record rather than published versions.
 
+## 1.6.0, 2026-12-11
+
+The first outside contributions, from josh-litch-halo-des: a config field for systems that ship more than one importable package, and a fix for barrels that name their source files with TypeScript extensions. Catalogs and export-hygiene scores change for systems with that barrel style, so re-run `extract` on them.
+
+### Added
+
+- **`extraPackages` system field.** A layered system ships more than a components and a tokens package: a recipes package, an icons package. Each `{ "pkg", "src" }` entry is allowed by the imports grader, subpaths included, and aliased to source in the `source-app` fixture's tsconfig and Vite config. Before, a cell that followed the system's own docs to `@acme/recipes` failed imports and compile, so the bench penalized a system for good docs. On the run that prompted it, 4 of 30 guided cells had failed for this reason alone. `grade` picks the field up for stored runs with no new generations.
+- **An import from an extra package counts as using the system.** A name bound from one counts as design-system usage in apiFidelity and Engagement, so a recipes-only cell is no longer graded "no design-system components used". The catalog covers `componentsPkg` only, so those names are listed in a "not checked" note on the cell that never gates, instead of passing as verified.
+- **A bad `extraPackages` entry stops the run instead of being graded.** A malformed entry is refused when the config loads, naming the system and the entry. An entry whose `src` has no `index.ts` is refused by `doctor`, before the first cell of a `run`, and before a `grade`; the same check refuses the field where the fixture cannot alias it, which today means `custom-elements` systems. Left alone, either fails compile in the agent's own file and gates as the agent's error.
+
+### Fixed
+
+- **Barrels with explicit TypeScript extensions.** A barrel written for a bundler with `allowImportingTsExtensions` (`export { Button } from './Button/index.ts'`) resolved to a directory called `Button/index`. `extract` kept the export name but recorded the wrong dir and no props (`props=0` for every component on one real system), and the audit's export-hygiene check reported every component dir as unreachable. `.ts`, `.tsx` and `.mts` specifiers now resolve like their NodeNext `.js` counterparts in all three places that walk a barrel.
+
 ## 1.5.0, 2026-10-30
 
 PDF reports and the measurement-integrity fixes ship together as 1.5.0; there was no 1.4.0.
